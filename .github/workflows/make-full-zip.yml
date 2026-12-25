@@ -1,0 +1,50 @@
+name: Make the full Ghost Deck zip
+# Builds the big 1.1 download from the 1.0 one plus the small update file, on GitHub's own computers, and attaches it to the 1.1 release.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/make-full-zip.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: v1.1-beta
+      OUT: Ghost-Deck-1.1-beta-Windows.zip
+    steps:
+      - name: Get the two files
+        run: |
+          set -euo pipefail
+          curl -fsSL -o old.zip "https://github.com/$REPO/releases/download/v1.0-beta/Ghost-Deck-1.0-beta-Windows.zip"
+          gh api "repos/$REPO/releases?per_page=50" > releases.json
+          jq -e --arg t "$TAG" '[.[] | select(.tag_name == $t)] | if length == 1 then .[0] else error("need exactly one 1.1 release, found \(length)") end' releases.json > release.json
+          id=$(jq -er '.assets[] | select(.name == "Ghost-Deck-1.1-beta-update-from-1.zip" and .state == "uploaded") | .id' release.json)
+          gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > small.zip
+          ls -l old.zip small.zip
+      - name: Build and check the new one
+        run: |
+          cat > build.py <<'PY'
+          import hashlib, os, shutil, sys, zipfile
+          old, small = zipfile.ZipFile("old.zip"), zipfile.ZipFile("small.zip"); new = {i.filename: i for i in small.infolist()}; out = os.environ["OUT"]
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as z:
+              for src, items in ((old, [i for i in old.infolist() if i.filename not in new]), (small, list(new.values()))):
+                  for i in items:
+                      n = zipfile.ZipInfo(i.filename, i.date_time); n.compress_type = i.compress_type; n.external_attr = i.external_attr; n.create_system = i.create_system; n.file_size = i.file_size
+                      with src.open(i) as a, z.open(n, "w") as b: shutil.copyfileobj(a, b, 1 << 22)
+          z = zipfile.ZipFile(out); assert z.testzip() is None, "damaged"
+          got = hashlib.sha256("\n".join(f"{n} {c} {s}" for n, c, s in sorted((i.filename, i.CRC, i.file_size) for i in z.infolist())).encode()).hexdigest()
+          print(len(z.namelist()), "files", os.path.getsize(out), "bytes", got)
+          if got != "4439dcf92d3f175ebb65fbe9d1879e6f47aaa783d23c6bdc7fd70c7bca1e9c6f": sys.exit("NOT the same as the tested 1.1, so nothing was attached")
+          PY
+          python3 build.py
+      - name: Attach it to the release
+        run: |
+          set -euo pipefail
+          rel=$(jq -er .id release.json)
+          for a in $(jq -r --arg n "$OUT" '.assets[] | select(.name == $n) | .id' release.json); do gh api -X DELETE "repos/$REPO/releases/assets/$a"; done
+          curl -fsS -X POST -T "$OUT" -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/zip" "https://uploads.github.com/repos/$REPO/releases/$rel/assets?name=$OUT" | jq '{name, state, size}'
